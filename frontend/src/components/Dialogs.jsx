@@ -61,7 +61,7 @@ export function CreateForm({ onClose, onSaved, now }) {
         <label className="check"><input name="triggers" type="checkbox" value="bid_received" defaultChecked />A new bid is received</label>
         <label className="check"><input name="triggers" type="checkbox" value="rank_change" />A supplier’s rank changes</label>
         <label className="check"><input name="triggers" type="checkbox" value="l1_change" />The lowest bidder (L1) changes</label>
-        <p className="hint">Only a strictly lower auction best price can trigger an extension, inside the current trigger window. The first bid does not extend. Forced close is always the limit.</p>
+        <p className="hint">Any selected condition can independently trigger one extension inside the current trigger window. Forced close is always the limit.</p>
       </fieldset><FormActions busy={busy} onClose={onClose} label="Create RFQ" />
     </form>
   </Dialog>;
@@ -79,7 +79,7 @@ export function QuoteForm({ auction, now, onClose, onSaved }) {
     setBusy(true); setError('');
     try {
       const result = await api(`/api/rfqs/${auction.id}/quotes`, {
-        carrier: f.get('carrier'), ...charges, transit_days: Number(f.get('transit_days')),
+        carrier: f.get('carrier'), supplier_password: f.get('supplier_password'), ...charges, transit_days: Number(f.get('transit_days')),
         valid_until: new Date(f.get('valid_until')).toISOString(),
       });
       onSaved(result.extended);
@@ -89,13 +89,15 @@ export function QuoteForm({ auction, now, onClose, onSaved }) {
     <p className="muted">{auction.reference} · {auction.currency} · Lowest: {money(auction.lowest_cents, auction.currency)}</p>
     <form onSubmit={submit}>{error && <div className="form-error" role="alert">{error}</div>}
       <div className="form-grid"><label className="full">Carrier / supplier name<input name="carrier" required maxLength="80" placeholder="Your carrier name" autoComplete="organization" /></label>
+        <label className="full">Supplier password<input name="supplier_password" type="password" required minLength="8" maxLength="128" autoComplete="current-password" /></label>
+        <p className="hint full">For a new supplier name, choose a password (at least 8 characters). Use the same password for later quotes. Seeded demo suppliers use demo-only-password.</p>
         {Object.keys(charges).map(key => <label key={key}>{key[0].toUpperCase() + key.slice(1)} charges
           <input name={key} type="number" min="0" max="1000000000" step="0.01" required placeholder="0.00" value={charges[key]}
             onChange={e => setCharges({ ...charges, [key]: e.target.value })} /></label>)}
         <label>Transit time (days)<input name="transit_days" type="number" min="1" max="3650" required placeholder="3" /></label>
         <label className="full">Quote valid until<input name="valid_until" type="datetime-local" required defaultValue={validUntil} /></label>
       </div><div className="quote-total"><span>Total quote</span><strong>{money(total, auction.currency)}</strong></div>
-      <p className="hint">Ranked on the total of all three charges. Revised quotes must lower your previous total. Equal totals with another supplier are not allowed.</p>
+      <p className="hint">Ranked on the total of all three charges. Equal totals and revisions are accepted; ties favor the supplier who first entered this RFQ.</p>
       <FormActions busy={busy} onClose={onClose} label="Submit quote" />
     </form>
   </Dialog>;

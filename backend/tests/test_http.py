@@ -25,12 +25,12 @@ class HTTPTests(unittest.TestCase):
                     start_at=(self.now-timedelta(minutes=1)).isoformat(),
                     close_at=(self.now+timedelta(minutes=5)).isoformat(),
                     forced_close_at=(self.now+timedelta(minutes=30)).isoformat(),
-                    service_date='2026-12-01', british_enabled=True, trigger_minutes=10,
+                    service_date='2026-12-01', british_enabled=True, trigger_minutes=20,
                     extension_minutes=5, triggers=['bid_received', 'rank_change', 'l1_change'])
         return {**data, **changes}
 
     def quote_payload(self, **changes):
-        return dict(carrier='Test A', freight='100', origin='0', destination='0', transit_days=2,
+        return dict(carrier='Test A', supplier_password='test-password', freight='100', origin='0', destination='0', transit_days=2,
                     valid_until=(self.now+timedelta(days=1)).isoformat()) | changes
 
     def test_static_files(self):
@@ -51,13 +51,13 @@ class HTTPTests(unittest.TestCase):
         path = f'/api/rfqs/{rfq_id}/quotes'
         first = self.client.post(path, json=self.quote_payload())
         self.assertEqual(first.status_code, 201)
-        self.assertFalse(first.json()['extended'])
+        self.assertTrue(first.json()['extended'])
         second = self.client.post(path, json=self.quote_payload(carrier='Test B', freight='90'))
         self.assertEqual(second.status_code, 201)
         self.assertTrue(second.json()['extended'])
         detail = self.client.get(f'/api/rfqs/{rfq_id}').json()
         self.assertEqual(detail['rankings'][0]['carrier'], 'Test B')
-        self.assertEqual(detail['rfq']['extension_count'], 1)
+        self.assertEqual(detail['rfq']['extension_count'], 2)
         self.assertEqual(detail['rfq']['bid_count'], 2)
         self.assertEqual(self.client.get('/api/rfqs').status_code, 200)
 
@@ -83,15 +83,35 @@ class HTTPTests(unittest.TestCase):
         path = f'/api/rfqs/{rfq_id}/quotes'
         self.client.post(path, json=self.quote_payload())
         tie = self.client.post(path, json=self.quote_payload(carrier='Test B'))
-        self.assertEqual(tie.status_code, 409)
-        self.assertIn('Equal totals', tie.json()['error'])
+        self.assertEqual(tie.status_code, 201)
+        impersonation = self.client.post(path, json=self.quote_payload(supplier_password='wrong-password', freight='80'))
+        self.assertEqual(impersonation.status_code, 401)
         duplicate = self.client.post('/api/rfqs', json=self.rfq_payload())
         self.assertEqual(duplicate.status_code, 409)
         invalid = self.client.post(path, json=self.quote_payload(carrier='Test C', freight='1.001'))
         self.assertEqual(invalid.status_code, 422)
         detail = self.client.get(f'/api/rfqs/{rfq_id}').json()
-        self.assertEqual(detail['rfq']['bid_count'], 1)
-        self.assertEqual(len(detail['events']), 2)
+        self.assertEqual(detail['rfq']['bid_count'], 2)
+        self.assertEqual(len(detail['events']), 5)
+
+    def test_each_trigger_end_to_end(self):
+        cases = {
+            'bid_received': [True, True, True, True, True],
+            'rank_change': [False, False, False, True, True],
+            'l1_change': [False, False, False, False, True],
+        }
+        for trigger, expected in cases.items():
+            with self.subTest(trigger=trigger):
+                rfq_id = self.client.post('/api/rfqs', json=self.rfq_payload(
+                    reference=trigger, triggers=[trigger], trigger_minutes=30, extension_minutes=1)).json()['id']
+                path = f'/api/rfqs/{rfq_id}/quotes'
+                for (carrier, price), extends in zip([('A','100'),('B','120'),('C','140'),('C','110'),('C','90')], expected):
+                    response = self.client.post(path, json=self.quote_payload(carrier=carrier, freight=price))
+                    self.assertEqual(response.status_code, 201, response.text)
+                    self.assertEqual(response.json()['extended'], extends)
+                detail = self.client.get(f'/api/rfqs/{rfq_id}').json()
+                self.assertEqual(detail['rfq']['extension_count'], sum(expected))
+                self.assertEqual(detail['rankings'][0]['carrier'], 'C')
 
     def test_missing_routes_and_static_traversal(self):
         for path in ['/missing', '/api/rfqs/99999', '/../server.py', '/assets/../server.py', '/assets/missing.js']:

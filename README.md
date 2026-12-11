@@ -99,12 +99,13 @@ Vite outputs `frontend/dist/`, which FastAPI serves alongside the API. Rebuild a
 
 ## Try it
 
-1. Create an RFQ with start now, close a few minutes ahead, and forced close later. Enable British Auction, set X = 10 and Y = 5, and select all three triggers.
-2. Submit Carrier A: freight 100, origin 0, destination 0, transit 3 days, and future quote validity. A becomes L1; the first quote does not extend.
-3. Submit Carrier B at 120. It becomes L2; the deadline does not move.
-4. Submit Carrier B again at 90. B becomes L1 and the deadline extends once, even though all three triggers match.
-5. Try Carrier C at 90. It is rejected because a current total of 90 already exists.
-6. Inspect the rankings, original/current/forced deadlines, complete quote history, and activity log. Search and status filters are on the listing page.
+1. Create three RFQs with start now, close 5 minutes ahead, forced close 30 minutes ahead, X = 30 and Y = 1. Enable only one trigger on each RFQ.
+2. On each RFQ submit A at 100, B at 120, C at 140, C at 110, then C at 90; use zero origin/destination charges, future validity and positive transit days. Set a different password for each supplier and reuse that password across RFQs.
+3. Expected extensions: Bid Received = 5; Rank Change = 2 (C moves L3 to L2, then L2 to L1); L1 Change = 1 (C takes L1). Submit quickly enough to remain inside each window.
+4. Try a fourth supplier at 90: the equal quote is accepted, and ties are ordered by first supplier entry. Try C with a wrong password: rejected without a bid or extension.
+5. Create an RFQ with a short forced cap and verify extensions stop at that cap. Inspect rankings, original/current/forced deadlines, history and activity log.
+
+Seeded demo suppliers use `demo-only-password`; never use it for real accounts. For pre-resubmission databases, old suppliers without credentials remain read-only: use a fresh `--db` file for the demo, or have an administrator provision credentials offline after verifying ownership.
 
 The UI refreshes every five seconds and updates countdowns every second. The server is authoritative; an auction may close between a UI refresh and a submission, in which case the server rejects the bid.
 
@@ -112,10 +113,9 @@ The UI refreshes every five seconds and updates countdowns every second. The ser
 
 - Rank by **freight + origin + destination** charges, in the RFQ's single currency. Store money as integer cents/paise, with at most two input decimals. No currency conversion.
 - Each supplier's **latest accepted quote** determines its rank. Preserve all earlier quotes in the price-sorted history. L1 is lowest, L2 second lowest, etc.
-- A revision must be strictly lower than that supplier's previous total. A supplier can submit a valid quote without beating L1.
-- Reject a total equal to another supplier's **current** total. A superseded historical quote does not block that amount.
-- Supplier identity is the entered carrier name, normalized for whitespace, Unicode compatibility, and case. This is a single-workspace demo with no login or identity verification; changing the name represents another supplier.
-- Multiple triggers use **OR**. A bid triggers **at most one** extension. It must beat the **previous auction-wide lowest total**, fall in the **current** close window, and match an enabled trigger. First bid never extends because there is no previous lowest.
+- Equal totals and upward/equal/downward revisions are accepted; the brief feedback does not establish a price-improvement requirement. Ties are resolved by first supplier entry in that RFQ, preserving a deterministic order across revisions.
+- Supplier identity uses a normalized carrier name and a password, provisioned on its first accepted bid and checked on every later bid. Passwords are stored only as salted PBKDF2 hashes. This prevents impersonation of registered names without the credential, but does not verify real-world company ownership at registration.
+- Multiple triggers use **OR**. A bid triggers **at most one** extension if it falls inside the **current** close window and matches any enabled trigger. Bid Received matches every valid bid, including the first.
 - A rank change means an existing supplier moves to a different numeric position. A first-time entrant counts if it displaces an existing supplier. L1 change means a different supplier takes first place. A leader improving its own price is not an L1/rank change; it can still match “bid received”.
 - Every qualifying bid adds Y minutes to the current close, capped at forced close. The updated close determines the next trigger window. Multiple matches do not multiply Y. At the cap, further valid bids are accepted until that deadline, but no extension is logged when no time can be added.
 - Bid start is inclusive, current close is exclusive. Window start (`close - X`) is inclusive. Forced close must be strictly after the original close and can equal an extended current close.
@@ -132,7 +132,7 @@ From `backend/`, run:
 uv run --locked python -m unittest discover -s tests -v
 ```
 
-33 tests cover the auction rules, concurrent submissions, deadline boundaries, persistence, request validation, API documentation, seeding, serving the React build, API-only operation, and allowed/disallowed CORS origins. The HTTP tests expect `frontend/dist/` to exist; run `npm run build` from `frontend/` if it is absent.
+Tests cover the auction rules, concurrent submissions, deadline boundaries, persistence, request validation, API documentation, seeding, serving the React build, API-only operation, and allowed/disallowed CORS origins. The HTTP tests expect `frontend/dist/` to exist; run `npm run build` from `frontend/` if it is absent.
 
 To run only the auction rule tests:
 
@@ -142,6 +142,6 @@ uv run --locked python -m unittest discover -s tests -p test_auction.py -v
 
 ## Scope
 
-Intentionally kept simple for the assignment: one process, three tables, four API operations, basic React components/hooks, and browser polling. Authentication/roles, multiple buyers, invitation management, notifications, award/payment flows, distributed deployment, and production hardening are outside this demo. See `docs/HLD.md` for concurrency and scale boundaries.
+Intentionally kept simple for the assignment: one process, four tables, four API operations, basic React components/hooks, and browser polling. Buyer authentication/roles, real-world supplier verification, multiple buyers, invitation management, notifications, award/payment flows, distributed deployment, and production hardening are outside this demo. See `docs/HLD.md` for concurrency and scale boundaries.
 
 Dependency management reference: [uv projects](https://docs.astral.sh/uv/guides/projects/).

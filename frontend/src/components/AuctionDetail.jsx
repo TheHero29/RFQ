@@ -32,7 +32,7 @@ export default function AuctionDetail({ data, now, onQuote }) {
               Origin {money(q.origin_cents, a.currency)} · Destination {money(q.destination_cents, a.currency)}</span></td>
             <td>{q.transit_days} days<span className="meta">Valid until {dateTime(q.valid_until)}</span></td>
           </tr>)}</tbody></table> : <Empty title="The competition is open">Supplier quotes will appear here.</Empty>}</div>
-        <p className="rank-note">L1 is the lowest bidder. Total = freight + origin + destination charges.</p></section>
+        <p className="rank-note">L1 is the lowest bidder. Total = freight + origin + destination charges. Ties favor earlier supplier entry.</p></section>
       <section className="panel below-panel"><div className="panel-heading"><div><h2>All submitted quotes</h2>
         <p className="muted">Complete price-sorted history, including earlier revisions.</p></div></div>
         <div className="table-wrap">{quotes.length ? <table className="history"><thead><tr>
@@ -47,7 +47,7 @@ export default function AuctionDetail({ data, now, onQuote }) {
         <div className="info-row" key={label}><span>{label}</span><strong>{value}</strong></div>)}
         <p className="field-label">{a.british_enabled ? 'Enabled triggers' : 'Extensions disabled'}</p>
         <p className="muted">{a.british_enabled ? a.triggers.map(t => <React.Fragment key={t}>{triggerLabels[t]}<br /></React.Fragment>) : 'Fixed close time'}</p>
-        {a.british_enabled && <p className="hint">Requires a new lowest price inside the trigger window. One extension per qualifying bid.</p>}
+        {a.british_enabled && <p className="hint">Any enabled trigger can extend the auction inside the current trigger window. One extension per qualifying bid.</p>}
       </section>
       <section className="panel"><h3>Activity log <span className="count">{events.length}</span></h3>
         <ol className="timeline">{events.map(e => <li key={e.id}>

@@ -1,6 +1,6 @@
 # Database design
 
-`backend/schema.sql` is the executable source of truth. All three tables are created automatically on startup; no migrations or external database service are required.
+`backend/schema.sql` is the executable source of truth. All four tables are created automatically on startup; no migrations or external database service are required.
 
 ## rfqs
 
@@ -23,6 +23,10 @@ One row per RFQ, including the immutable configuration and mutable current close
 
 Database checks enforce `start < original_close <= current_close <= forced_close` and `original_close < forced_close`. The API also validates dates, currency, field lengths, trigger keys, and numeric ranges. Status is computed, not stored, so it cannot go stale.
 
+## supplier_accounts
+
+One credential per normalized supplier identity across RFQs. `carrier_key` is the primary key, `carrier` is the canonical display name, and `salt` and `password_hash` are binary salted PBKDF2-HMAC-SHA256 material. The first valid bid registers an unused name; subsequent bids verify its password. Legacy names with quotes but no credential are blocked from new bids until independently provisioned. Passwords are not returned or logged.
+
 ## quotes
 
 One immutable row per accepted quote, including every revision.
@@ -38,9 +42,7 @@ One immutable row per accepted quote, including every revision.
 | `valid_until` | Quote validity timestamp |
 | `submitted_at` | Server-recorded acceptance timestamp |
 
-Index `(rfq_id, carrier_key, id DESC)` supports latest-quote lookup. A supplier's latest row per RFQ is the active quote; earlier rows remain visible as superseded. Rankings sort active quotes by total. Unique current totals and decreasing own revisions are enforced inside the serialized bid transaction because a normal UNIQUE constraint on immutable history would incorrectly reject prices used only in superseded quotes.
-
-A separate supplier table would imply a supplier registration lifecycle that this assignment does not require. Identity is scoped to an RFQ and derived from the carrier name. A production system should replace this with authenticated supplier IDs.
+Index `(rfq_id, carrier_key, id DESC)` supports latest-quote lookup. A supplier's latest row per RFQ is the active quote; earlier rows remain visible as superseded. Rankings sort active quotes by total, breaking ties by first supplier entry in the RFQ. Equal totals and all price revisions are accepted. The normalized key links quotes to supplier credentials logically; no foreign key is imposed on historical rows from pre-resubmission databases. Production onboarding should verify company ownership before issuing credentials.
 
 ## events
 

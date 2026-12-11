@@ -36,7 +36,7 @@ class AuctionTests(unittest.TestCase):
         return self.store.create(RFQCreate.model_validate(data))
 
     def quote(self, carrier='A', freight='100', **changes):
-        data = dict(carrier=carrier, freight=freight, origin='0', destination='0',
+        data = dict(carrier=carrier, supplier_password='test-password', freight=freight, origin='0', destination='0',
                     transit_days=3, valid_until=(self.now+timedelta(days=1)).isoformat())
         data.update(changes)
         return data
@@ -51,29 +51,31 @@ class AuctionTests(unittest.TestCase):
         with self.store.connection(write=True) as db:
             db.execute('UPDATE rfqs SET triggers=? WHERE id=?', (json.dumps(triggers), self.rfq))
 
-    def test_first_bid_does_not_extend(self):
-        self.assertFalse(self.bid()['extended'])
-        self.assertEqual(self.view()['rfq']['extension_count'], 0)
+    def test_first_bid_extends_when_bid_received_enabled(self):
+        self.assertTrue(self.bid()['extended'])
+        self.assertEqual(self.view()['rfq']['extension_count'], 1)
 
-    def test_lower_non_leading_quote_is_accepted_without_extension(self):
+    def test_non_leading_bids_extend_inside_window(self):
         self.bid('A', '100')
-        self.bid('B', '130')
-        self.assertFalse(self.bid('B', '120')['extended'])
+        self.now += timedelta(minutes=5)
+        self.assertTrue(self.bid('B', '130')['extended'])
+        self.now += timedelta(minutes=5)
+        self.assertTrue(self.bid('B', '120')['extended'])
         self.assertEqual([q['carrier'] for q in self.view()['rankings']], ['A', 'B'])
 
     def test_repeated_extensions_are_capped(self):
-        self.bid('A', '100')
-        self.assertTrue(self.bid('B', '90')['extended'])  # close 10:15
+        self.assertTrue(self.bid('A', '100')['extended'])  # close 10:15
         self.now += timedelta(minutes=5)
-        self.assertTrue(self.bid('C', '80')['extended'])  # close 10:20
+        self.assertTrue(self.bid('B', '90')['extended'])  # close 10:20
         self.now += timedelta(minutes=5)
-        self.assertTrue(self.bid('D', '70')['extended'])  # capped at 10:22
-        self.assertFalse(self.bid('E', '60')['extended'])
+        self.assertTrue(self.bid('C', '80')['extended'])  # capped at 10:22
+        self.now += timedelta(minutes=2)
+        self.assertFalse(self.bid('D', '70')['extended'])
         v = self.view()
         self.assertEqual(v['rfq']['close_at'], v['rfq']['forced_close_at'])
         self.assertEqual(v['rfq']['extension_count'], 3)
         self.assertTrue(next(e for e in v['events'] if e['kind']=='extension')['details']['capped'])
-        self.now += timedelta(minutes=12)
+        self.now += timedelta(minutes=10)
         self.assertEqual(self.view()['rfq']['status'], 'Force Closed')
         with self.assertRaises(Invalid):
             self.bid('F', '50')
@@ -81,12 +83,13 @@ class AuctionTests(unittest.TestCase):
     def test_multiple_matching_triggers_add_only_one_extension(self):
         self.set_triggers(['bid_received','rank_change','l1_change'])
         self.bid('A', '100')
+        self.now += timedelta(minutes=5)
         self.bid('B', '90')
         v = self.view()
-        self.assertEqual(v['rfq']['extension_count'], 1)
+        self.assertEqual(v['rfq']['extension_count'], 2)
         event = next(e for e in v['events'] if e['kind']=='extension')
         self.assertEqual(set(event['details']['triggers']), {'bid_received','rank_change','l1_change'})
-        self.assertEqual(datetime.fromisoformat(v['rfq']['close_at']).minute, 15)
+        self.assertEqual(datetime.fromisoformat(v['rfq']['close_at']).minute, 20)
 
     def test_leader_improving_own_price_does_not_change_l1_identity(self):
         self.set_triggers(['l1_change'])
@@ -98,12 +101,13 @@ class AuctionTests(unittest.TestCase):
         self.set_triggers(['rank_change'])
         self.assertFalse(self.bid('A', '100')['extended'])
         self.assertFalse(self.bid('B', '140')['extended'])
-        self.assertFalse(self.bid('C', '120')['extended'])  # B moves but no new low.
+        self.assertTrue(self.bid('C', '120')['extended'])  # B moves from L2 to L3 without a new low.
+        self.now += timedelta(minutes=5)
         self.assertTrue(self.bid('C', '90')['extended'])
 
     def test_trigger_window_moves_with_current_close(self):
-        self.bid('A', '100')
-        self.bid('B', '90')  # close now +15; now is outside updated 10-minute window.
+        self.bid('A', '100')  # close now +15; now is outside updated 10-minute window.
+        self.assertFalse(self.bid('B', '90')['extended'])
         self.assertFalse(self.bid('C', '80')['extended'])
         self.now += timedelta(minutes=5)  # inclusive window boundary
         self.assertTrue(self.bid('D', '70')['extended'])
@@ -115,13 +119,13 @@ class AuctionTests(unittest.TestCase):
 
     def test_reject_at_exact_close_and_after_without_log_changes(self):
         self.bid()
-        self.now += timedelta(minutes=10)
+        self.now += timedelta(minutes=15)
         for offset in (0, 1, 3600):
             self.now += timedelta(seconds=offset)
             with self.assertRaises(Invalid):
                 self.bid('B', '90')
         self.assertEqual(self.view()['rfq']['bid_count'], 1)
-        self.assertEqual(len(self.view()['events']), 2)
+        self.assertEqual(len(self.view()['events']), 3)
 
     def test_normal_close_stays_closed_past_forced_deadline(self):
         self.now += timedelta(hours=1)
@@ -142,23 +146,50 @@ class AuctionTests(unittest.TestCase):
         self.bid('A', '100')
         self.assertFalse(self.bid('B', '90')['extended'])
 
-    def test_ties_rejected_against_current_total(self):
+    def test_equal_totals_are_accepted_and_ranked_stably(self):
         self.bid('A', '100', origin='5', destination='10')
-        with self.assertRaisesRegex(Invalid, 'Equal totals'):
-            self.bid('B', '110', origin='5')
-        self.assertEqual(self.view()['rfq']['bid_count'], 1)
+        self.bid('B', '110', origin='5')
+        self.bid('A', '115')
+        self.assertEqual(self.view()['rfq']['bid_count'], 3)
+        self.assertEqual([q['carrier'] for q in self.view()['rankings']], ['A', 'B'])
 
-    def test_revisions_lower_own_total_and_keep_history(self):
+    def test_revisions_keep_identity_and_history_without_price_restriction(self):
         self.bid(' Carrier  A ', '100')
         self.bid('carrier a', '90')
         for price in ('90', '110'):
-            with self.assertRaises(Invalid):
-                self.bid('CARRIER A', price)
+            self.bid('CARRIER A', price)
         v = self.view()
         self.assertEqual(len(v['rankings']), 1)
-        self.assertEqual(len(v['quotes']), 2)
+        self.assertEqual(len(v['quotes']), 4)
         self.assertEqual(sum(q['current'] for q in v['quotes']), 1)
-        self.assertEqual(v['rankings'][0]['total_cents'], 9000)
+        self.assertEqual(v['rankings'][0]['total_cents'], 11000)
+        self.assertEqual(v['rankings'][0]['carrier'], 'Carrier A')
+
+    def test_supplier_cannot_impersonate_existing_name(self):
+        self.bid('Carrier A')
+        before = self.view()
+        with self.assertRaises(Invalid) as error:
+            self.bid(' carrier a ', '80', supplier_password='wrong-password')
+        self.assertEqual(error.exception.status, 401)
+        self.assertEqual(self.view(), before)
+        self.bid('carrier a', '80')
+        self.assertEqual(self.view()['rfq']['suppliers'], 1)
+
+    def test_rank_change_by_revision_without_new_low(self):
+        self.set_triggers(['rank_change'])
+        self.bid('A', '100')
+        self.bid('B', '120')
+        self.bid('C', '140')
+        self.assertTrue(self.bid('C', '110')['extended'])
+        self.assertEqual([q['carrier'] for q in self.view()['rankings']], ['A', 'C', 'B'])
+
+    def test_l1_trigger_ignores_nonleading_rank_change(self):
+        self.set_triggers(['l1_change'])
+        self.assertFalse(self.bid('A', '100')['extended'])
+        self.bid('B', '120')
+        self.bid('C', '140')
+        self.assertFalse(self.bid('C', '110')['extended'])
+        self.assertTrue(self.bid('C', '90')['extended'])
 
     def test_tie_with_superseded_quote_is_allowed(self):
         self.bid('A', '100')
@@ -207,8 +238,9 @@ class AuctionTests(unittest.TestCase):
             self.store.detail(999)
         self.assertEqual(result.exception.status,404)
 
-    def test_concurrent_equal_bids_accept_exactly_one(self):
+    def test_concurrent_equal_bids_both_accepted_and_window_rechecked(self):
         self.bid('First', '200')
+        self.now += timedelta(minutes=5)
         barrier = Barrier(2)
         def place(carrier):
             barrier.wait()
@@ -219,11 +251,11 @@ class AuctionTests(unittest.TestCase):
                 return False
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(place,['A','B']))
-        self.assertEqual(sum(results),1)
+        self.assertEqual(sum(results),2)
         v = self.view()
-        self.assertEqual(v['rfq']['bid_count'],2)
-        self.assertEqual(v['rfq']['extension_count'],1)
-        self.assertEqual(len(v['events']),4)
+        self.assertEqual(v['rfq']['bid_count'],3)
+        self.assertEqual(v['rfq']['extension_count'],2)
+        self.assertEqual(len(v['events']),6)
 
     def test_persistence_after_reopening(self):
         self.bid()

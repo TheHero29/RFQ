@@ -1,5 +1,8 @@
 """Auction rules and SQLite transactions. HTTP routes live in main.py."""
+import hashlib
+import hmac
 import json
+import secrets
 import sqlite3
 import unicodedata
 from contextlib import contextmanager
@@ -68,7 +71,8 @@ class Store:
         rows = db.execute('''SELECT q.* FROM quotes q WHERE rfq_id=? AND NOT EXISTS
             (SELECT 1 FROM quotes newer WHERE newer.rfq_id=q.rfq_id
              AND newer.carrier_key=q.carrier_key AND newer.id>q.id)
-            ORDER BY total_cents, id''', (rfq_id,)).fetchall()
+            ORDER BY total_cents, (SELECT MIN(first.id) FROM quotes first
+                WHERE first.rfq_id=q.rfq_id AND first.carrier_key=q.carrier_key), id''', (rfq_id,)).fetchall()
         return [dict(row) for row in rows]
 
     @staticmethod
@@ -144,6 +148,23 @@ class Store:
             self.event(db, cur.lastrowid, 'created', now, {'message': 'RFQ created.'})
             return cur.lastrowid
 
+    @staticmethod
+    def authenticate_supplier(db, key, carrier, password):
+        account = db.execute('SELECT * FROM supplier_accounts WHERE carrier_key=?', (key,)).fetchone()
+        if account is None:
+            # Old databases lack credentials: never let a new claimant take over a legacy identity.
+            if db.execute('SELECT 1 FROM quotes WHERE carrier_key=? LIMIT 1', (key,)).fetchone():
+                raise Invalid('Legacy supplier has no credential. Contact the workspace administrator.', 409)
+            salt = secrets.token_bytes(16)
+            digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 600_000)
+            db.execute('INSERT INTO supplier_accounts(carrier_key,carrier,salt,password_hash) VALUES(?,?,?,?)',
+                       (key, carrier, salt, digest))
+            return carrier
+        digest = hashlib.pbkdf2_hmac('sha256', password.encode(), account['salt'], 600_000)
+        if not hmac.compare_digest(digest, account['password_hash']):
+            raise Invalid('Invalid supplier credentials.', 401)
+        return account['carrier']
+
     def bid(self, rfq_id, data: QuoteCreate):
         carrier = data.carrier
         key = unicodedata.normalize('NFKC', carrier).casefold()
@@ -163,12 +184,14 @@ class Store:
                 raise Invalid('This auction is closed. No more bids can be accepted.', 409)
             if validity <= now:
                 raise Invalid('Quote validity must be in the future.')
+            carrier = self.authenticate_supplier(db, key, carrier, data.supplier_password.get_secret_value())
+            # Authentication may take time; never accept a bid after its deadline.
+            now = millis(self.clock())
+            if now >= row['close_at'] or now >= row['forced_close_at']:
+                raise Invalid('This auction is closed. No more bids can be accepted.', 409)
+            if validity <= now:
+                raise Invalid('Quote validity must be in the future.')
             before = self.latest(db, rfq_id)
-            own = next((q for q in before if q['carrier_key'] == key), None)
-            if own and total >= own['total_cents']:
-                raise Invalid('A revised quote must be strictly below your previous total.', 409)
-            if any(q['carrier_key'] != key and q['total_cents'] == total for q in before):
-                raise Invalid('Equal totals are not allowed. Another supplier already has this total.', 409)
             cur = db.execute('''INSERT INTO quotes(rfq_id,carrier,carrier_key,freight_cents,origin_cents,
                 destination_cents,total_cents,transit_days,valid_until,submitted_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?)''', (rfq_id, carrier, key, *amounts, total, transit, validity, now))
@@ -183,11 +206,9 @@ class Store:
             if before and before[0]['carrier_key'] != after[0]['carrier_key']:
                 matched.append('l1_change')
             matched = [t for t in matched if t in json.loads(row['triggers'])]
-            # The first bid has no previous lowest to beat and never extends the auction.
-            improves_lowest = bool(before) and total < before[0]['total_cents']
             in_window = now >= row['close_at'] - row['trigger_minutes'] * 60000
             extended = False
-            if row['british_enabled'] and improves_lowest and in_window and matched:
+            if row['british_enabled'] and in_window and matched:
                 new_close = min(row['close_at'] + row['extension_minutes'] * 60000, row['forced_close_at'])
                 if new_close > row['close_at']:
                     db.execute('UPDATE rfqs SET close_at=? WHERE id=?', (new_close, rfq_id))
@@ -195,7 +216,7 @@ class Store:
                         'quote_id': cur.lastrowid, 'old_close_at': iso(row['close_at']),
                         'new_close_at': iso(new_close), 'triggers': matched,
                         'capped': new_close == row['forced_close_at'],
-                        'message': 'New lowest quote inside the trigger window; auction extended.'})
+                        'message': 'Selected trigger matched inside the trigger window; auction extended.'})
                     extended = True
             return {'quote_id': cur.lastrowid, 'extended': extended}
 
@@ -214,7 +235,7 @@ def seed(store):
     b = store.create(payload('RFQ-002', 'Pune to Delhi · Express shipment', 120, 'l1_change'))
     for rfq_id, carrier, freight in [(a, 'Blue Dart', '42000'), (a, 'Delhivery', '39500'),
                                       (a, 'TCI Express', '41000'), (b, 'Gati', '68000')]:
-        store.bid(rfq_id, QuoteCreate(carrier=carrier, freight=freight, origin='1500', destination='1000',
+        store.bid(rfq_id, QuoteCreate(carrier=carrier, supplier_password='demo-only-password', freight=freight, origin='1500', destination='1000',
                               transit_days=3, valid_until=(now+timedelta(days=10)).isoformat()))
     scheduled = payload('RFQ-003', 'Chennai to Hyderabad · Weekly delivery', 180)
     scheduled.start_at = now + timedelta(hours=1)

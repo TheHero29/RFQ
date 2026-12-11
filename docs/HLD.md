@@ -1,6 +1,6 @@
 # High-level design
 
-The buyer creates an RFQ and its auction rules. Suppliers submit quotes through the same demo workspace. A single Uvicorn process runs FastAPI, serving both the frontend and JSON API; SQLite stores RFQs, immutable quotes, and the activity log.
+The buyer creates an RFQ and its auction rules. Suppliers submit quotes through the same demo workspace. A single Uvicorn process runs FastAPI, serving both the frontend and JSON API; SQLite stores RFQs, supplier credentials, immutable quotes, and the activity log.
 
 ![Architecture](architecture.svg)
 
@@ -10,6 +10,7 @@ flowchart LR
     API --> Rules[Pydantic validation / auction rules]
     Rules -->|One transaction per write| DB[(SQLite)]
     API -->|Static files| UI
+    DB --> Suppliers[Supplier credentials]
     DB --> RFQs[RFQs]
     DB --> Quotes[Quotes]
     DB --> Events[Activity events]
@@ -23,7 +24,7 @@ flowchart LR
 | `backend/app/main.py` / FastAPI | Declares routes, serves the React build, translates domain errors, generates OpenAPI and `/docs` |
 | `backend/app/models.py` / Pydantic | Validates field types, currency amounts, timezone-aware timestamps, and auction configuration |
 | `backend/app/auction.py` / `Store` | Computes rankings/status, enforces bidding rules, accepts quotes and applies extensions atomically |
-| SQLite | Persists RFQs, all submitted quotes, and creation/bid/extension events |
+| SQLite | Persists RFQs, supplier credential hashes, all submitted quotes, and creation/bid/extension events |
 
 The frontend uses React with ordinary components, useState, useEffect, and a hash link for detail navigation. No router or state library is needed. Vite compiles JSX and bundles React into `frontend/dist/`; FastAPI serves that build through FileResponse and StaticFiles, and Uvicorn runs the application in one process. No ORM, queue, scheduler, cache, or WebSocket server is needed. SQL initialization runs safely on each startup. Five-second polling is sufficient for this simplified assignment.
 
@@ -37,9 +38,9 @@ Development uses Vite and Uvicorn as two processes with an `/api` proxy. The bun
 
 1. FastAPI validates the body using the Pydantic request model. The endpoint passes the typed model to `Store`; money is converted from Decimal to integer minor units.
 2. Acquire a SQLite write reservation with `BEGIN IMMEDIATE` before reading the authoritative server time, RFQ deadline, and current quotes.
-3. Reject bidding before start or at/after current/forced close. Check validity, supplier revision, and duplicate total rules.
+3. Reject bidding before start or at/after current/forced close. Check validity and authenticate the supplier; provision its credential only on a first accepted bid. Equal totals and revisions are valid. Recheck the clock after credential verification.
 4. Insert the quote and bid event. Compare rankings before and after the insertion.
-5. Evaluate `British enabled AND beats previous lowest AND inside current window AND any enabled trigger matches`.
+5. Evaluate `British enabled AND inside current window AND any enabled trigger matches`.
 6. When eligible, compute `min(current_close + Y, forced_close)`. Update close and append an extension event with old/new deadlines, matching triggers, and cap information only if time was actually added.
 7. Commit the quote, new deadline, and events together. Roll back everything on failure.
 
@@ -58,22 +59,22 @@ A closed auction whose current deadline is before forced close remains Closed fo
 | `GET /api/rfqs` | None | RFQ summaries and server time |
 | `POST /api/rfqs` | RFQ and configuration fields | `201 {id}` |
 | `GET /api/rfqs/{id}` | None | RFQ, latest supplier rankings, complete price-sorted quote history, newest-first activity, server time |
-| `POST /api/rfqs/{id}/quotes` | Carrier, three charges, transit days, validity | `201 {quote_id, extended}` |
+| `POST /api/rfqs/{id}/quotes` | Carrier, supplier password, three charges, transit days, validity | `201 {quote_id, extended}` |
 
 JSON field names are shown in the browser's requests and in the HTTP tests. Money inputs (`freight`, `origin`, `destination`) may be decimal strings; responses use integer `*_cents` fields. Dates/times are ISO 8601 with timezone offsets; service date is `YYYY-MM-DD`. Trigger keys are `bid_received`, `rank_change`, and `l1_change`.
 
-Errors use `{ "error": "message" }`: 422 for FastAPI/Pydantic request validation, 400 for domain input rules, 404 for missing records/routes, 405 for unsupported methods, 409 for bidding/uniqueness conflicts, and 503 for database unavailability. Exception handlers preserve the error envelope expected by React. FastAPI handles body parsing and field validation; there is no custom HTTP parser or application body-size middleware. Timestamps and prices supplied by clients never control auction time or the derived quote total.
+Errors use `{ "error": "message" }`: 422 for FastAPI/Pydantic request validation, 400 for domain input rules, 401 for invalid supplier credentials, 404 for missing records/routes, 405 for unsupported methods, 409 for bidding/uniqueness conflicts, and 503 for database unavailability. Exception handlers preserve the error envelope expected by React. FastAPI handles body parsing and field validation; there is no custom HTTP parser or application body-size middleware. Timestamps and prices supplied by clients never control auction time or the derived quote total.
 
 Interactive API documentation is at `/docs`; `/openapi.json` includes the RFQCreate and QuoteCreate request schemas. Endpoints are normal synchronous functions, so FastAPI runs SQLite operations in its thread pool. The application lifespan initializes the database and optional demo data at startup, without database writes during module import.
 
 ## Scope and tradeoffs
 
-- This is a local, trusted demonstration. The entered carrier name is identity; there is no authentication, buyer/supplier authorization, tenant separation, or protection against someone impersonating a carrier. The listener binds to `127.0.0.1` by default.
+- This is a local demonstration. Supplier names are normalized and registered on first accepted bid with a password; subsequent quotes require that credential. Salted PBKDF2-HMAC-SHA256 hashes are persisted, never plaintext. This is credential verification, not real-world carrier ownership verification. Production needs verified onboarding, buyer authorization, tenant separation, TLS and rate limiting. The listener binds to `127.0.0.1` by default.
 - SQLite gives simple, durable transactions with one writer. A larger deployment could move the same critical section to PostgreSQL with a row lock per RFQ. This implementation does not claim distributed scale.
 - Polling can show up to five seconds of stale status, while bid validation always uses current server state. Network errors are surfaced and subsequent polls retry.
 - Rankings and quote history are computed on demand, with no pagination. This suits an assignment's small dataset; large bid volumes would need paging and query optimization.
 - RFQ editing, deleting, cancellation, early close, supplier invitations, quote withdrawal, awards, notifications, and currency conversion are not required and are omitted.
-- An additional extension condition applies: only new auction-wide best prices qualify. Consequently the three original triggers often overlap; they remain individually selectable to satisfy the assignment, with meaningful differences when the current leader improves its own bid.
+- Triggers are independently evaluated: any accepted bid, a change in an existing supplier's numeric rank (including displacement by a new supplier), or a change of L1 identity. First entry into an empty auction is not a rank/L1 change. Ties use first supplier entry; price revisions need not improve. These tie and initial-rank conventions are documented assumptions based on reviewer feedback.
 
 ## Success metrics
 

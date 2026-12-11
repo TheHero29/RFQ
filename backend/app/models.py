@@ -3,7 +3,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 Money = Annotated[Decimal, Field(ge=0, le=1_000_000_000, decimal_places=2, allow_inf_nan=False)]
 Minutes = Annotated[int, Field(strict=True, ge=1, le=1440)]
@@ -43,6 +43,7 @@ class QuoteCreate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
 
     carrier: str = Field(min_length=1, max_length=80)
+    supplier_password: SecretStr = Field(min_length=8, max_length=128)
     freight: Money
     origin: Money
     destination: Money

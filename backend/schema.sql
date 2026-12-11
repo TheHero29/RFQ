@@ -19,6 +19,12 @@ CREATE TABLE IF NOT EXISTS rfqs (
     CHECK(original_close_at < forced_close_at),
     CHECK(close_at <= forced_close_at)
 );
+CREATE TABLE IF NOT EXISTS supplier_accounts (
+    carrier_key TEXT PRIMARY KEY NOT NULL,
+    carrier TEXT NOT NULL,
+    salt BLOB NOT NULL,
+    password_hash BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS quotes (
     id INTEGER PRIMARY KEY,
     rfq_id INTEGER NOT NULL REFERENCES rfqs(id),
